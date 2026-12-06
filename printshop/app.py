@@ -41,6 +41,7 @@ def create_app(test_config=None):
         pass
 
     init_app(app)
+    repair_pending_batches(app)
 
     # ---------------------------------------------------------------- routes
     @app.route("/")
@@ -213,7 +214,9 @@ def create_app(test_config=None):
             return redirect(url_for("job_dashboard", job_id=job_id))
 
         planned_papers = parse_seq(batch["paper_nos"])
-        checked = request.form.getlist("printed_paper")
+        # 去重：历史脏数据里一批可能出现重复纸号，勾一次只能登记一道
+        planned_papers = list(dict.fromkeys(planned_papers))
+        checked = list(dict.fromkeys(request.form.getlist("printed_paper")))
         unknown = [p for p in checked if p not in planned_papers]
         if unknown:
             flash("回报中包含不属于本批的纸号，回报已退回。", "error")
@@ -257,6 +260,11 @@ def create_app(test_config=None):
                 "reported_papers = ?, reported_at = datetime('now') "
                 "WHERE id = ?",
                 (actual_plate, ",".join(checked), batch["id"]),
+            )
+            # 实装色版即印台当前色版：重启后余下排程与换版次数都从这块版起算
+            db.execute(
+                "UPDATE job SET current_plate = ? WHERE id = ?",
+                (actual_plate, job_id),
             )
 
             # 按实报结果重排余下批次
@@ -326,3 +334,62 @@ def _insert_planned_batches(db, job_id, active_queues, current_plate):
             (job_id, next_seq, b["plate"], ",".join(b["papers"])),
         )
         next_seq += 1
+
+
+def repair_pending_batches(app):
+    """启动自愈：修正旧版本可能留下的待回报脏批次。
+
+    旧排程会把一张纸连印的两道同色版合并进一批（paper_nos 里纸号重复），
+    师傅勾一次就会登记两道。对每个作业按 sheet 已登记进度与当前实装色版
+    重排全部 pending 批次；已回报批次作为审计轨迹原样保留。
+    干净库上本函数为空操作。
+
+    多 worker 同时启动时，用 BEGIN IMMEDIATE 串行化：后到的 worker 拿到
+    写锁后重新读取，发现已被前一个 worker 修好即跳过，避免重复重排。
+    """
+    with app.app_context():
+        db = get_db()
+        db.execute("PRAGMA busy_timeout = 5000")
+        job_ids = [r["id"] for r in db.execute("SELECT id FROM job")]
+        for job_id in job_ids:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                job = db.execute(
+                    "SELECT * FROM job WHERE id = ?", (job_id,)
+                ).fetchone()
+                pending = db.execute(
+                    "SELECT * FROM batch WHERE job_id = ? AND status = 'pending' "
+                    "ORDER BY seq_no",
+                    (job_id,),
+                ).fetchall()
+                dirty = any(
+                    len(parse_seq(b["paper_nos"]))
+                    != len(set(parse_seq(b["paper_nos"])))
+                    for b in pending
+                )
+                if dirty:
+                    queues = {}
+                    active_sheets = db.execute(
+                        "SELECT * FROM sheet WHERE job_id = ? "
+                        "AND status = 'active'",
+                        (job_id,),
+                    ).fetchall()
+                    for s in active_sheets:
+                        rem = remaining_queues(
+                            parse_seq(s["should_seq"]),
+                            parse_seq(s["printed_seq"]),
+                        )
+                        if rem:
+                            queues[s["paper_no"]] = rem
+                    db.execute(
+                        "DELETE FROM batch WHERE job_id = ? "
+                        "AND status = 'pending'",
+                        (job_id,),
+                    )
+                    _insert_planned_batches(
+                        db, job_id, queues, job["current_plate"]
+                    )
+                db.execute("COMMIT")
+            except Exception:
+                db.execute("ROLLBACK")
+                raise

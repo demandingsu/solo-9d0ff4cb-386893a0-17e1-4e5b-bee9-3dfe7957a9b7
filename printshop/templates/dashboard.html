@@ -54,6 +54,10 @@
 <h2>续印批次
   <span class="muted">（余下待回报批次换版次数：{{ pending_changes }}）</span>
 </h2>
+<p class="muted">
+  每批每张纸只印一道：同一张纸连印两道同色版时会拆成相邻两批，
+  相邻两批色版相同则<strong>无需换版</strong>；勾一次只登记本批实印的一道。
+</p>
 {% if not batches %}
 <p class="muted">暂无批次，所有纸均已印完或转入重印名单。</p>
 {% endif %}

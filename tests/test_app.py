@@ -241,3 +241,146 @@ def test_persistence_across_requests(client, app):
     client2 = app2.test_client()
     page = client2.get("/job/1").get_data(as_text=True)
     assert "已印完" in page
+
+
+def test_same_plate_consecutive_steps_use_separate_batches(client, app):
+    """同版连印：同一张纸的两道同色版必须拆成两批，勾一次只登记一道。"""
+    create_job(client, "青", [("p1", "青,青,品", "")])
+    batches = get_batches(app)
+    assert [b["plate"] for b in batches] == ["青", "青", "品"]
+    for b in batches:
+        assert parse_seq(b["paper_nos"]).count("p1") == 1, (
+            "同一张纸在一批内只能出现一次"
+        )
+
+    # 回报第一道青：只登记一道，且印台当前色版更新为青
+    first = batches[0]
+    client.post(
+        f"/job/1/batch/{first['id']}/report",
+        data={"actual_plate": "青", "printed_paper": ["p1"]},
+    )
+    sheets = {s["paper_no"]: s for s in get_sheets(app)}
+    assert sheets["p1"]["printed_seq"] == "青", "勾一次只能登记一道"
+    assert sheets["p1"]["status"] == "active"
+
+    # 第二批仍是青（相邻同版不换版），回报后再登记一道
+    second = pending_head(app)
+    assert second["plate"] == "青"
+    client.post(
+        f"/job/1/batch/{second['id']}/report",
+        data={"actual_plate": "青", "printed_paper": ["p1"]},
+    )
+    sheets = {s["paper_no"]: s for s in get_sheets(app)}
+    assert sheets["p1"]["printed_seq"] == "青,青"
+
+    # 余下只剩品一道；印台当前是青，故余下换版次数为 1
+    head = pending_head(app)
+    assert head["plate"] == "品"
+    page = client.get("/job/1").get_data(as_text=True)
+    assert "余下待回报批次换版次数：1" in page
+
+
+def test_partial_report_replans_from_actual_plate_and_restarts(client, app):
+    """部分回报后按实报色版重排；重启应用后仍从该色版起算换版次数。"""
+    create_job(
+        client,
+        "青",
+        [
+            ("p1", "青,品,黄", "青"),
+            ("p2", "青,品,黄", "青"),
+        ],
+    )
+    first = get_batches(app)[0]
+    # 只勾 p1，本批实装 品
+    client.post(
+        f"/job/1/batch/{first['id']}/report",
+        data={"actual_plate": "品", "printed_paper": ["p1"]},
+    )
+    db = sqlite3.connect(app.config["DATABASE"])
+    db.row_factory = sqlite3.Row
+    job = db.execute("SELECT current_plate FROM job WHERE id = 1").fetchone()
+    db.close()
+    assert job["current_plate"] == "品", "回报后印台当前色版必须更新为实装色版"
+
+    # 重启：新建应用实例指向同一库，余下排程与换版次数从 品 起算
+    app2 = create_app({"TESTING": True, "DATABASE": app.config["DATABASE"]})
+    client2 = app2.test_client()
+    head = pending_head(app2)
+    assert head["plate"] == "品"  # p2 下一道是品，当前实装即品，零换版
+    page = client2.get("/job/1").get_data(as_text=True)
+    assert "印台当前色版：" in page and "<code>品</code>" in page
+    # 品（不换）→ 黄（1 次换版）
+    assert "余下待回报批次换版次数：1" in page
+
+    # 已回报记录照常可查
+    db = sqlite3.connect(app2.config["DATABASE"])
+    db.row_factory = sqlite3.Row
+    reported = db.execute(
+        "SELECT * FROM batch WHERE status = 'reported'"
+    ).fetchall()
+    assert len(reported) == 1
+    assert reported[0]["actual_plate"] == "品"
+    assert reported[0]["paper_nos"] == "p1,p2"  # 计划纸号保留
+    assert reported[0]["reported_papers"] == "p1"  # 实际只登记勾中的 p1
+    db.close()
+
+    # 续印完成
+    client2.post(
+        f"/job/1/batch/{head['id']}/report",
+        data={"actual_plate": "品", "printed_paper": ["p2"]},
+    )
+    yellow = pending_head(app2)
+    client2.post(
+        f"/job/1/batch/{yellow['id']}/report",
+        data={"actual_plate": "黄", "printed_paper": ["p1", "p2"]},
+    )
+    assert all(s["status"] == "done" for s in get_sheets(app2))
+
+
+def test_startup_repairs_legacy_duplicate_paper_batches(client, app):
+    """旧版本留下的「同纸重复」待回报批次，重启后按已登记进度自愈重排。"""
+    create_job(client, "青", [("p1", "青,青,品", "")])
+    # 直插库模拟旧排程：两道青被合并进一批，paper_nos 里 p1 重复
+    db = sqlite3.connect(app.config["DATABASE"])
+    db.execute("DELETE FROM batch")
+    db.execute(
+        "INSERT INTO batch (job_id, seq_no, plate, paper_nos, status) "
+        "VALUES (1, 1, '青', 'p1,p1', 'pending')"
+    )
+    db.commit()
+    db.close()
+
+    # 重启即自愈：脏批次被拆成两批，已登记进度（尚未印）不变
+    app2 = create_app({"TESTING": True, "DATABASE": app.config["DATABASE"]})
+    batches = get_batches(app2)
+    assert [b["plate"] for b in batches] == ["青", "青", "品"]
+    assert all(
+        parse_seq(b["paper_nos"]) == ["p1"] for b in batches
+    ), "自愈后每批 p1 至多出现一次"
+
+    # 干净库重启为空操作：批次不发生变化
+    before = get_batches(app2)
+    create_app({"TESTING": True, "DATABASE": app.config["DATABASE"]})
+    assert get_batches(app2) == before
+
+
+def test_duplicate_checkbox_submission_registers_only_one_step(client, app):
+    """即使表单被构造出重复勾选，一张纸一批也只登记一道（防御旧脏批次）。"""
+    create_job(client, "青", [("p1", "青,青,品", "")])
+    # 直插库构造旧脏批次
+    db = sqlite3.connect(app.config["DATABASE"])
+    db.execute("DELETE FROM batch")
+    cur = db.execute(
+        "INSERT INTO batch (job_id, seq_no, plate, paper_nos, status) "
+        "VALUES (1, 1, '青', 'p1,p1', 'pending')"
+    )
+    dirty_id = cur.lastrowid
+    db.commit()
+    db.close()
+
+    client.post(
+        f"/job/1/batch/{dirty_id}/report",
+        data={"actual_plate": "青", "printed_paper": ["p1", "p1"]},
+    )
+    sheets = {s["paper_no"]: s for s in get_sheets(app)}
+    assert sheets["p1"]["printed_seq"] == "青", "重复勾选不得登记两道"

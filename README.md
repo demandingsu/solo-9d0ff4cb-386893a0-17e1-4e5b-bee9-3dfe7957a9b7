@@ -35,18 +35,28 @@ DATABASE=./instance/printshop.db python wsgi.py
 ### 最小换版排程（`printshop/scheduler.py`）
 
 把每张纸的剩余版序看成队列，一批只能印同一种色版，本批把所有「队首正好是
-该色版」的纸各推进一步。问题规模极小（≤6 张 × ≤4 道），用 **Dijkstra 状态
-搜索**求换版次数最少的批次序列，状态为每张纸的已推进步数，边权为「本批色版
-与当前装机色版不同则 1」——首批若与印台当前色版相同则零换版。
+该色版」的纸各推进一步。**每张纸在同一批至多出现一次**：同一张纸连印两道
+同色版（如 `青,青`）时拆成相邻两批，杜绝「勾一次记两道」，相邻两批同版
+不换版。问题规模极小（≤6 张 × ≤4 道），用 **Dijkstra 状态搜索**求换版
+次数最少的批次序列，状态为「每张纸的已推进步数 + 上一批色版」，边权为
+「本批色版与**上一批色版**不同则 1」——首批若与印台当前色版相同则零换版；
+印台未装版（空串）时首批只是装版，同样零换版。
 `tests/test_scheduler.py` 用逐纸顺序全排列穷举对照，验证换版次数确实最优。
 
 ### 回报（仪表盘批次卡片 → `/report`）
 
-- 师傅填**实装色版**、勾选本批实际印过的纸；只有勾中的纸会登记。
+- 师傅填**实装色版**、勾选本批实际印过的纸；只有勾中的纸会登记，
+  且一张纸一批只登记一道（计划纸号与勾选均去重，防御历史脏批次）。
 - 实装色版与该纸应印的下一道相同：已印版序追加一道，印完转 `done`。
 - 实装色版不符：勾中的纸判错版，转 `reprint`，版序不追加。
 - 未勾选的纸不做任何改动；批次关闭后，按当前所有 `active` 纸的实际剩余队列、
   以**实装色版为新的装机色版**重新排程（已回报批次保留为审计轨迹）。
+- `job.current_plate` 同步更新为本次实装色版：重启后余下排程与换版次数
+  都从这块版起算。
+- 应用启动时执行一次自愈（`repair_pending_batches`）：旧版本可能把同纸两道
+  同版合并进一批（`paper_nos` 纸号重复），发现这种待回报脏批次时按已登记
+  进度与当前色版重排，已回报记录原样保留；多 worker 并发启动用
+  `BEGIN IMMEDIATE` 串行化，干净库为空操作。
 - 已回报批次再次提交 → 提示「旧批回报一律退回」，库内零改动；
   非队首的待回报批次同样拒收，保证严格按批顺序回报。
 
@@ -54,9 +64,9 @@ DATABASE=./instance/printshop.db python wsgi.py
 
 | 表 | 关键字段 |
 | --- | --- |
-| `job` | `current_plate`（建档时装机色版） |
+| `job` | `current_plate`（印台当前实装色版，每次回报后同步为实装色版，重启据此起算换版次数） |
 | `sheet` | `paper_no`、`should_seq`、`printed_seq`、`status`（active/done/reprint/reprint_done） |
-| `batch` | `seq_no`、`plate`、`paper_nos`、`status`（pending/reported）、`actual_plate`、`reported_papers`、`reported_at` |
+| `batch` | `seq_no`、`plate`、`paper_nos`（每批每纸至多一次）、`status`（pending/reported）、`actual_plate`、`reported_papers`、`reported_at` |
 
 单作业模型：重新建档会清空旧作业（页面上有「清空重建」按钮，带确认）。
 
